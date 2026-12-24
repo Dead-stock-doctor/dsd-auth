@@ -66,7 +66,7 @@ def verify(client, method="GET"):
 
 
 def test_listed_manager_can_approve(client, monkeypatch):
-    assert sign_in(client, monkeypatch) == "/"
+    assert sign_in(client, monkeypatch) == "/today"
     assert client.get("/auth/me").json() == {"email": "boss@shop.test", "role": "manager", "signed_in": True}
     allowed = verify(client, "POST")
     assert allowed.status_code == 204
@@ -80,7 +80,7 @@ def test_viewer_can_read_but_not_change(client, monkeypatch):
 
 
 def test_unlisted_account_is_refused(client, monkeypatch):
-    assert sign_in(client, monkeypatch, email="stranger@shop.test") == "/?sign_in=not_allowed"
+    assert sign_in(client, monkeypatch, email="stranger@shop.test") == "/today?sign_in=not_allowed"
     assert verify(client).status_code == 401
 
 
@@ -92,13 +92,13 @@ def test_unlisted_account_is_refused(client, monkeypatch):
     ],
 )
 def test_untrusted_google_tokens_are_refused(client, monkeypatch, claims):
-    assert sign_in(client, monkeypatch, **claims) == "/?sign_in=failed"
+    assert sign_in(client, monkeypatch, **claims) == "/today?sign_in=failed"
     assert verify(client).status_code == 401
 
 
 def test_wrong_state_and_a_second_use_are_refused(client, monkeypatch):
-    assert sign_in(client, monkeypatch, state="other") == "/?sign_in=expired"
-    assert client.get("/auth/callback", params={"code": "c", "state": "x"}).headers["location"] == "/?sign_in=expired"
+    assert sign_in(client, monkeypatch, state="other") == "/today?sign_in=expired"
+    assert client.get("/auth/callback", params={"code": "c", "state": "x"}).headers["location"] == "/today?sign_in=expired"
     assert verify(client).status_code == 401
 
 

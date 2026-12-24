@@ -1,4 +1,4 @@
-"""auth (B, :8001, stretch): Google sign-in (code flow with PKCE), an email allow-list and our own JWT.
+"""auth (B, :8001, stretch): Google or password sign-in, an email allow-list and our own JWT.
 
 The browser reaches this service only through the web app's nginx, under /api/auth. The session is a
 JWT in an HttpOnly cookie, so page scripts never see it. nginx asks /auth/verify before it forwards
@@ -10,6 +10,8 @@ import hmac
 import json
 import logging
 import secrets
+import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from typing import Annotated, Any
@@ -18,10 +20,13 @@ from urllib.parse import urlencode
 import httpx
 import jwt
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import RedirectResponse
 from jwt.algorithms import RSAAlgorithm
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from . import accounts
+from .passwords import Attempts, hash_password, matches
 from .settings import Role, Settings, settings
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -32,6 +37,7 @@ GOOGLE_ISSUERS = ["https://accounts.google.com", "accounts.google.com"]
 SERVICE = "auth"
 ISSUER = "dsd-auth"
 KEY_ID = "dsd-1"
+DASHBOARD = "/today"  # the web page to return to; "/" is the public home page
 SESSION, PENDING = "dsd_session", "dsd_sign_in"  # cookie names, and the audience of the token inside
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
@@ -40,7 +46,19 @@ logging.basicConfig(level=settings.log_level)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(SERVICE)
 
-app = FastAPI(title=SERVICE, description="Google sign-in, JWT issuer")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    if settings.enabled:
+        await accounts.create_tables()
+    yield
+
+
+app = FastAPI(title=SERVICE, description="Google and password sign-in, JWT issuer", lifespan=lifespan)
+
+guesses = Attempts(limit=5, window_seconds=15 * 60)  # per email
+sign_ups = Attempts(limit=20, window_seconds=60 * 60)  # for everyone together
 
 
 def get_settings() -> Settings:
@@ -54,6 +72,27 @@ class User(BaseModel):
     email: str
     role: Role
     signed_in: bool = True  # False for the demo user, when sign-in is off
+
+
+class Credentials(BaseModel):
+    email: str = Field(max_length=254)
+    password: str = Field(max_length=256)
+
+
+class SignUp(BaseModel):
+    email: str = Field(max_length=254, pattern=r"^\s*[^@\s]+@[^@\s]+\.[^@\s]+\s*$")
+    password: str = Field(min_length=10, max_length=256)
+
+
+class RoleChange(BaseModel):
+    role: Role
+
+
+class AccountView(BaseModel):
+    id: uuid.UUID
+    email: str
+    role: Role
+    created_at: datetime
 
 
 class SignInFailed(Exception):
@@ -83,6 +122,11 @@ def _set_cookie(response: Response, name: str, value: str, lifetime: timedelta, 
         name, value, max_age=int(lifetime.total_seconds()), httponly=True, samesite="lax",
         secure=config.google_redirect_uri.startswith("https://"),
     )
+
+
+def _start_session(response: Response, claims: dict[str, str], config: Settings) -> None:
+    lifetime = timedelta(hours=config.token_hours)
+    _set_cookie(response, SESSION, _sign(claims, SESSION, lifetime, config), lifetime, config)
 
 
 def fetch_id_token(code: str, verifier: str, config: Settings) -> str:
@@ -127,14 +171,21 @@ def verify_google_token(id_token: str, nonce: str, config: Settings) -> str:
     return claims["email"].lower()
 
 
-def current_user(config: Config, dsd_session: Annotated[str | None, Cookie()] = None) -> User:
+async def current_user(config: Config, dsd_session: Annotated[str | None, Cookie()] = None) -> User:
     if not config.enabled:
         return User(email="demo@localhost", role="manager", signed_in=False)
     try:
-        email = _read(dsd_session, SESSION, config)["sub"]
+        claims = _read(dsd_session, SESSION, config)
+        email = claims["sub"]
     except (jwt.PyJWTError, KeyError) as exc:
         raise HTTPException(401, "sign in first") from exc
-    # Looked up on every request, so removing an email takes effect without waiting for expiry.
+    # Looked up on every request, so a changed role or a removed person takes effect without waiting for expiry.
+    if "account" in claims:
+        # Nobody checked that this person owns the email, so it must never give them the allow-list's role.
+        account = await accounts.get(uuid.UUID(claims["account"]))
+        if account is None:
+            raise HTTPException(401, "sign in first")
+        return User(email=account.email, role=account.role)
     role = config.allowed.get(email)
     if role is None:
         raise HTTPException(403, "this account is not on the allow-list")
@@ -142,6 +193,21 @@ def current_user(config: Config, dsd_session: Annotated[str | None, Cookie()] = 
 
 
 CurrentUser = Annotated[User, Depends(current_user)]
+
+
+def needs_accounts(config: Config) -> None:
+    if not config.enabled:
+        raise HTTPException(503, "Accounts are not set up on this server yet.")
+
+
+def needs_manager(user: CurrentUser) -> User:
+    if user.role != "manager":
+        raise HTTPException(403, "only a manager can do this")
+    return user
+
+
+HasAccounts = Depends(needs_accounts)  # listed before Manager, so a demo user never reaches the accounts
+Manager = Annotated[User, Depends(needs_manager)]
 
 
 @app.get("/health")
@@ -153,7 +219,9 @@ async def health() -> dict:
 def login(config: Config):
     """Start the flow. State, nonce and verifier wait in a signed cookie that lasts ten minutes."""
     if not config.enabled:
-        return RedirectResponse("/", 303)
+        return RedirectResponse(DASHBOARD, 303)
+    if not config.google_client_id:
+        return RedirectResponse(f"{DASHBOARD}?sign_in=no_google", 303)
     pending = {name: secrets.token_urlsafe(32) for name in ("state", "nonce", "verifier")}
     digest = hashlib.sha256(pending["verifier"].encode()).digest()
     query = {
@@ -178,8 +246,8 @@ def callback(
     config: Config, code: str = "", state: str = "", dsd_sign_in: Annotated[str | None, Cookie()] = None
 ):
     """Finish the flow and go back to the app, with a session or with a reason."""
-    if not config.enabled:
-        return RedirectResponse("/", 303)
+    if not config.google_client_id:
+        return RedirectResponse(DASHBOARD, 303)
     try:
         try:
             pending = _read(dsd_sign_in, PENDING, config)
@@ -193,13 +261,84 @@ def callback(
         if email not in config.allowed:
             log.warning("refused an account that is not on the allow-list")
             raise SignInFailed("not_allowed")
-        response = RedirectResponse("/", 303)
-        lifetime = timedelta(hours=config.token_hours)
-        _set_cookie(response, SESSION, _sign({"sub": email}, SESSION, lifetime, config), lifetime, config)
+        response = RedirectResponse(DASHBOARD, 303)
+        _start_session(response, {"sub": email}, config)
     except SignInFailed as exc:
-        response = RedirectResponse(f"/?sign_in={exc}", 303)
+        response = RedirectResponse(f"{DASHBOARD}?sign_in={exc}", 303)
     response.delete_cookie(PENDING)
     return response
+
+
+@app.post("/auth/signup", status_code=201, dependencies=[HasAccounts])
+async def sign_up(form: SignUp, response: Response, config: Config) -> User:
+    """Open to anyone who can reach the page. A new account may only view until a manager changes that."""
+    email = form.email.strip().lower()
+    if not sign_ups.start("all"):
+        raise HTTPException(429, "Too many new accounts. Try again in an hour.")
+    if email in config.allowed:
+        raise HTTPException(409, "This email signs in with Google.")
+    hashed = await run_in_threadpool(hash_password, form.password)
+    account = await accounts.add(email, hashed, first_is_manager=not config.allowed)
+    if account is None:
+        raise HTTPException(409, "This email already has an account. Sign in instead.")
+    log.info("new account, role %s", account.role)
+    _start_session(response, {"sub": email, "account": str(account.id)}, config)
+    return User(email=email, role=account.role)
+
+
+@app.post("/auth/password", dependencies=[HasAccounts])
+async def password_login(form: Credentials, response: Response, config: Config) -> User:
+    email = form.email.strip().lower()
+    if not guesses.start(email):
+        log.warning("too many password attempts for one email")
+        raise HTTPException(429, "Too many tries. Wait 15 minutes, then try again.")
+    account = await accounts.by_email(email)
+    if not await run_in_threadpool(matches, form.password, account and account.password_hash):
+        raise HTTPException(401, "The email or password is wrong.")
+    guesses.clear(email)
+    _start_session(response, {"sub": email, "account": str(account.id)}, config)
+    return User(email=email, role=account.role)
+
+
+@app.get("/auth/options")
+async def options(config: Config) -> dict[str, bool]:
+    """What the sign-in pages should say. `first`: the next account becomes the manager."""
+    return {
+        "accounts": config.enabled,
+        "google": bool(config.google_client_id),
+        "first": config.enabled and not config.allowed and await accounts.is_empty(),
+    }
+
+
+@app.get("/auth/accounts", dependencies=[HasAccounts])
+async def list_accounts(_: Manager) -> list[AccountView]:
+    return [AccountView.model_validate(a, from_attributes=True) for a in await accounts.everyone()]
+
+
+async def _someone_else(account_id: uuid.UUID, user: Manager) -> uuid.UUID:
+    """Managers cannot change themselves, so there is always one left."""
+    account = await accounts.get(account_id)
+    if account is None:
+        raise HTTPException(404, "This account no longer exists.")
+    if account.email == user.email:
+        raise HTTPException(400, "You cannot change your own account. Ask another manager.")
+    return account_id
+
+
+OtherAccount = Annotated[uuid.UUID, Depends(_someone_else)]
+
+
+@app.patch("/auth/accounts/{account_id}", dependencies=[HasAccounts])
+async def change_role(account_id: OtherAccount, change: RoleChange) -> AccountView:
+    account = await accounts.set_role(account_id, change.role)
+    if account is None:
+        raise HTTPException(404, "This account no longer exists.")
+    return AccountView.model_validate(account, from_attributes=True)
+
+
+@app.delete("/auth/accounts/{account_id}", status_code=204, dependencies=[HasAccounts])
+async def remove_account(account_id: OtherAccount) -> None:
+    await accounts.remove(account_id)
 
 
 @app.post("/auth/logout", status_code=204)
