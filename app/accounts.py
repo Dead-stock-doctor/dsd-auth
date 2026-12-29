@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.schema import CreateSchema
 
-from .settings import Role, settings
+from .settings import STAFF, Role, StaffRole, settings
 
 SCHEMA = "auth"
 FIRST_ACCOUNT_LOCK = 8001  # any number no other service locks on
@@ -42,18 +42,23 @@ async def create_tables() -> None:
         await conn.run_sync(Base.metadata.create_all)
 
 
-async def is_empty() -> bool:
+def _staff_count():
+    return select(func.count()).select_from(Account).where(Account.role.in_(STAFF))
+
+
+async def has_no_staff() -> bool:
     async with Session() as s:
-        return await s.scalar(select(func.count()).select_from(Account)) == 0
+        return await s.scalar(_staff_count()) == 0
 
 
-async def add(email: str, password_hash: str, first_is_manager: bool) -> Account | None:
-    """A new account may only view, except the first. None if the email already has an account."""
+async def add(email: str, password_hash: str, first_is_manager: bool, role: Role = "viewer") -> Account | None:
+    """New staff may only view, except the first, who becomes the manager. Shoppers and businesses never see the
+    dashboard and never become the manager. None if the email already has an account."""
     async with Session() as s:
         if is_postgres:  # two people signing up at once must not both be the first
             await s.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": FIRST_ACCOUNT_LOCK})
-        is_first = await s.scalar(select(func.count()).select_from(Account)) == 0
-        role: Role = "manager" if is_first and first_is_manager else "viewer"
+        if role == "viewer" and first_is_manager and await s.scalar(_staff_count()) == 0:
+            role = "manager"
         account = Account(email=email, password_hash=password_hash, role=role)
         s.add(account)
         try:
@@ -78,7 +83,7 @@ async def everyone() -> list[Account]:
         return list(await s.scalars(select(Account).order_by(Account.created_at)))
 
 
-async def set_role(account_id: uuid.UUID, role: Role) -> Account | None:
+async def set_role(account_id: uuid.UUID, role: StaffRole) -> Account | None:
     async with Session() as s:
         account = await s.get(Account, account_id)
         if account:

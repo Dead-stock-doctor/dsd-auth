@@ -8,7 +8,9 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-Role = Literal["manager", "viewer"]
+StaffRole = Literal["manager", "viewer"]
+Role = Literal["manager", "viewer", "customer", "business"]
+STAFF = ("manager", "viewer")
 
 
 class Settings(BaseSettings):

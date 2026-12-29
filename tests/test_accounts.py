@@ -186,3 +186,42 @@ def test_everything_is_off_without_a_key(server):
     assert sign_up(server, "a@shop.test").status_code == 503
     assert enter(server, "a@shop.test").status_code == 503
     assert server.get("/auth/accounts").status_code == 503
+
+
+def join(client, email, kind):
+    client.cookies.clear()
+    return client.post("/auth/signup", json={"email": email, "password": PASSWORD, "kind": kind})
+
+
+@pytest.mark.parametrize("kind", ["customer", "business"])
+def test_shoppers_get_the_storefront_and_never_the_dashboard(server, kind):
+    r = join(server, "new@example.com", kind)
+    assert r.status_code == 201 and r.json() == {"email": "new@example.com", "role": kind, "signed_in": True}
+    assert verify(server) == 403 and verify(server, "POST") == 403
+    assert server.get("/auth/accounts").status_code == 403
+    shop = server.get("/auth/verify-shop")
+    assert shop.status_code == 204 and shop.headers["x-user-role"] == kind
+    assert shop.headers["x-user-id"] != "new@example.com"
+    server.cookies.clear()
+    assert server.get("/auth/verify-shop").status_code == 401
+
+
+def test_the_first_staff_account_is_the_manager_even_after_shoppers(server):
+    join(server, "asha@example.com", "customer")
+    assert server.get("/auth/options").json()["first"] is True
+    assert sign_up(server, "boss@example.com").json()["role"] == "manager"
+    assert sign_up(server, "clerk@example.com").json()["role"] == "viewer"
+
+
+def test_a_shopper_cannot_be_made_a_manager_but_can_be_removed(server):
+    sign_up(server, "boss@example.com")
+    join(server, "asha@example.com", "customer")
+    enter(server, "boss@example.com")
+    asha = ids(server)["asha@example.com"]
+    assert server.patch(f"/auth/accounts/{asha}", json={"role": "manager"}).status_code == 400
+    assert server.patch(f"/auth/accounts/{asha}", json={"role": "business"}).status_code in (400, 422)
+    assert server.delete(f"/auth/accounts/{asha}").status_code == 204
+
+
+def test_nobody_can_ask_to_be_a_manager(server):
+    assert join(server, "x@example.com", "manager").status_code == 422
