@@ -8,6 +8,10 @@ from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from dsd_common.secrets import load_key_vault
+
+load_key_vault()  # D52: secrets from Azure Key Vault when AZURE_KEYVAULT_URL is set, else .env
+
 StaffRole = Literal["manager", "viewer"]
 Role = Literal["manager", "viewer", "customer", "business"]
 STAFF = ("manager", "viewer")
