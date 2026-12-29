@@ -14,7 +14,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
 
 import httpx
@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 
 from . import accounts
 from .passwords import Attempts, hash_password, matches
-from .settings import Role, Settings, settings
+from .settings import STAFF, Role, Settings, StaffRole, settings
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -72,6 +72,7 @@ class User(BaseModel):
     email: str
     role: Role
     signed_in: bool = True  # False for the demo user, when sign-in is off
+    account_id: uuid.UUID | None = Field(default=None, exclude=True)
 
 
 class Credentials(BaseModel):
@@ -82,10 +83,11 @@ class Credentials(BaseModel):
 class SignUp(BaseModel):
     email: str = Field(max_length=254, pattern=r"^\s*[^@\s]+@[^@\s]+\.[^@\s]+\s*$")
     password: str = Field(min_length=10, max_length=256)
+    kind: Literal["staff", "customer", "business"] = "staff"
 
 
 class RoleChange(BaseModel):
-    role: Role
+    role: StaffRole
 
 
 class AccountView(BaseModel):
@@ -185,7 +187,7 @@ async def current_user(config: Config, dsd_session: Annotated[str | None, Cookie
         account = await accounts.get(uuid.UUID(claims["account"]))
         if account is None:
             raise HTTPException(401, "sign in first")
-        return User(email=account.email, role=account.role)
+        return User(email=account.email, role=account.role, account_id=account.id)
     role = config.allowed.get(email)
     if role is None:
         raise HTTPException(403, "this account is not on the allow-list")
@@ -271,14 +273,16 @@ def callback(
 
 @app.post("/auth/signup", status_code=201, dependencies=[HasAccounts])
 async def sign_up(form: SignUp, response: Response, config: Config) -> User:
-    """Open to anyone who can reach the page. A new account may only view until a manager changes that."""
+    """Open to anyone who can reach the page. Shoppers and businesses get their own pages and nothing else.
+    New staff may only view until a manager changes that."""
     email = form.email.strip().lower()
     if not sign_ups.start("all"):
         raise HTTPException(429, "Too many new accounts. Try again in an hour.")
     if email in config.allowed:
         raise HTTPException(409, "This email signs in with Google.")
     hashed = await run_in_threadpool(hash_password, form.password)
-    account = await accounts.add(email, hashed, first_is_manager=not config.allowed)
+    role: Role = "viewer" if form.kind == "staff" else form.kind
+    account = await accounts.add(email, hashed, first_is_manager=not config.allowed, role=role)
     if account is None:
         raise HTTPException(409, "This email already has an account. Sign in instead.")
     log.info("new account, role %s", account.role)
@@ -302,11 +306,11 @@ async def password_login(form: Credentials, response: Response, config: Config) 
 
 @app.get("/auth/options")
 async def options(config: Config) -> dict[str, bool]:
-    """What the sign-in pages should say. `first`: the next account becomes the manager."""
+    """What the sign-in pages should say. `first`: the next staff account becomes the manager."""
     return {
         "accounts": config.enabled,
         "google": bool(config.google_client_id),
-        "first": config.enabled and not config.allowed and await accounts.is_empty(),
+        "first": config.enabled and not config.allowed and await accounts.has_no_staff(),
     }
 
 
@@ -325,11 +329,19 @@ async def _someone_else(account_id: uuid.UUID, user: Manager) -> uuid.UUID:
     return account_id
 
 
+async def _another_staff_member(account_id: Annotated[uuid.UUID, Depends(_someone_else)]) -> uuid.UUID:
+    """Anyone can sign up as a shopper, so one click must not be able to turn a shopper into a manager."""
+    account = await accounts.get(account_id)
+    if account is None or account.role not in STAFF:
+        raise HTTPException(400, "Only staff accounts can become managers.")
+    return account_id
+
+
 OtherAccount = Annotated[uuid.UUID, Depends(_someone_else)]
 
 
 @app.patch("/auth/accounts/{account_id}", dependencies=[HasAccounts])
-async def change_role(account_id: OtherAccount, change: RoleChange) -> AccountView:
+async def change_role(account_id: Annotated[uuid.UUID, Depends(_another_staff_member)], change: RoleChange) -> AccountView:
     account = await accounts.set_role(account_id, change.role)
     if account is None:
         raise HTTPException(404, "This account no longer exists.")
@@ -363,7 +375,19 @@ def me(user: CurrentUser) -> User:
 
 @app.get("/auth/verify", status_code=204)
 def verify(user: CurrentUser, x_original_method: Annotated[str, Header()] = "GET"):
-    """For nginx auth_request: 204 to allow, 401 or 403 to refuse."""
+    """For nginx auth_request in front of the dashboard's data: 204 to allow, 401 or 403 to refuse."""
+    if user.role not in STAFF:
+        raise HTTPException(403, "this page is for the store's staff")
     if x_original_method.upper() not in SAFE_METHODS and user.role != "manager":
         raise HTTPException(403, "only a manager can change this")
     return Response(status_code=204, headers={"X-User-Email": user.email})
+
+
+@app.get("/auth/verify-shop", status_code=204)
+def verify_shop(user: CurrentUser):
+    """For nginx auth_request in front of the storefront, which decides by itself what each role may do.
+
+    The id is the account's, not the email: someone who signs up later with a removed person's email is a new person.
+    """
+    return Response(status_code=204, headers={
+        "X-User-Email": user.email, "X-User-Role": user.role, "X-User-Id": str(user.account_id or user.email)})
