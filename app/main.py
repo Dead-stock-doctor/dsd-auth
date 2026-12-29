@@ -25,6 +25,8 @@ from fastapi.responses import RedirectResponse
 from jwt.algorithms import RSAAlgorithm
 from pydantic import BaseModel, Field
 
+from dsd_common.metrics import instrument
+
 from . import accounts
 from .passwords import Attempts, hash_password, matches
 from .settings import STAFF, Role, Settings, StaffRole, settings
@@ -56,6 +58,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title=SERVICE, description="Google and password sign-in, JWT issuer", lifespan=lifespan)
+instrument(app)
 
 guesses = Attempts(limit=5, window_seconds=15 * 60)  # per email
 sign_ups = Attempts(limit=20, window_seconds=60 * 60)  # for everyone together
