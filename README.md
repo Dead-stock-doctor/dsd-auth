@@ -1,3 +1,48 @@
+<!-- repo-header -->
+# dsd-auth
+
+Part of Dead Stock Doctor: the whole system, its docs and how to run it are in [dead-stock-doctor/dsd-platform](https://github.com/dead-stock-doctor/dsd-platform).
+
+- **Owner:** Mohammad (B), team `@dead-stock-doctor/team-orchestration`
+- **Port:** 8001
+- **Image:** `ghcr.io/dead-stock-doctor/dsd-auth:<git sha>` (and `:main`)
+
+## Endpoints
+
+- `GET /.well-known/jwks.json`
+- `GET /auth/accounts`
+- `DELETE /auth/accounts/{account_id}`
+- `PATCH /auth/accounts/{account_id}`
+- `GET /auth/callback`
+- `GET /auth/login`
+- `POST /auth/logout`
+- `GET /auth/me`
+- `GET /auth/options`
+- `POST /auth/password`
+- `POST /auth/signup`
+- `GET /auth/verify`
+- `GET /auth/verify-shop`
+- `GET /health`
+
+## Run
+
+```sh
+docker build -t dsd-auth . && docker run --env-file .env -p 8001:8001 dsd-auth
+# or the whole system: see dsd-platform (make clone-all && make up)
+```
+
+## Test
+
+```sh
+uv sync
+uv run ruff check .
+uv run pytest -q
+```
+
+The database tests need Postgres with pgvector: set `DATABASE_URL` and `TEST_DATABASE_URL` to `postgresql+asyncpg://dsd:dsd@localhost:5432/dsd` (CI starts `pgvector/pgvector:pg16`); without them they skip or use SQLite.
+
+<!-- /repo-header -->
+
 # auth
 
 Email and password accounts, Google sign-in (code flow with PKCE) with an allow-list, and an 8-hour RS256 session.
