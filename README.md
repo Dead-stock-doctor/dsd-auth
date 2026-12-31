@@ -3,6 +3,14 @@
 
 Part of Dead Stock Doctor: the whole system, its docs and how to run it are in [dead-stock-doctor/dsd-platform](https://github.com/dead-stock-doctor/dsd-platform).
 
+**In short:**
+
+- Sign-in for the manager dashboard and the business portal.
+- Google sign-in (optional) or local accounts; issues signed JWTs that nginx checks on every request.
+- Roles: staff (manager, viewer) and approved businesses.
+- Needs its own signing key (`JWT_PRIVATE_KEY` or a mounted key file), never committed.
+- Owner: team-orchestration.
+
 - **Owner:** Mohammad (B), team `@dead-stock-doctor/team-orchestration`
 - **Port:** 8001
 - **Image:** `ghcr.io/dead-stock-doctor/dsd-auth:<git sha>` (and `:main`)
